@@ -1,0 +1,133 @@
+name: Build LiveYT Installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: python -m pip install --upgrade pyinstaller customtkinter psutil pillow
+
+      - name: Make app icon
+        shell: pwsh
+        run: python live_yt.py --make-icon
+
+      # Pakai rilis STABIL FFmpeg (bukan build "master" harian yang bisa membawa bug RTMP)
+      - name: Download FFmpeg (rilis stabil)
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $urls = @(
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          )
+          $ok = $false
+          foreach ($u in $urls) {
+            try {
+              Invoke-WebRequest -Uri $u -OutFile ffmpeg.zip -MaximumRetryCount 3 -RetryIntervalSec 5
+              Expand-Archive -Force ffmpeg.zip ffmpeg_tmp
+              $exe = Get-ChildItem -Recurse ffmpeg_tmp -Filter ffmpeg.exe | Select-Object -First 1
+              Copy-Item $exe.FullName ffmpeg.exe
+              $ok = $true
+              break
+            } catch { Write-Host "Gagal dari $u : $_" }
+          }
+          if (-not $ok) { throw "FFmpeg gagal diunduh dari semua sumber" }
+          ./ffmpeg.exe -version | Select-Object -First 1
+          if (-not (./ffmpeg.exe -hide_banner -encoders | Select-String "libx264")) { throw "FFmpeg tanpa libx264" }
+
+      - name: Make version info
+        shell: pwsh
+        run: |
+          $n = $env:GITHUB_RUN_NUMBER
+          $v = @"
+          VSVersionInfo(
+            ffi=FixedFileInfo(filevers=(1, 0, 0, $n), prodvers=(1, 0, 0, $n), mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
+            kids=[
+              StringFileInfo([StringTable('040904B0', [
+                StringStruct('CompanyName', 'LiveYT'),
+                StringStruct('FileDescription', 'LiveYT - YouTube Live Streamer'),
+                StringStruct('FileVersion', '1.0.0.$n'),
+                StringStruct('InternalName', 'LiveYT'),
+                StringStruct('OriginalFilename', 'LiveYT.exe'),
+                StringStruct('ProductName', 'LiveYT'),
+                StringStruct('ProductVersion', '1.0.0.$n')])]),
+              VarFileInfo([VarStruct('Translation', [1033, 1200])])
+            ]
+          )
+          "@
+          Set-Content -Path version.txt -Value $v -Encoding utf8
+
+      # --onedir (bukan --onefile): tidak mengekstrak ratusan MB ke TEMP tiap dibuka,
+      # start lebih cepat, RAM lebih hemat, dan jauh lebih jarang dianggap virus.
+      - name: Build app (onedir)
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --onedir --noconsole --noupx --name LiveYT --icon icon.ico --version-file version.txt --collect-all customtkinter --add-data "icon.ico;." --add-binary "ffmpeg.exe;." live_yt.py
+          if (-not (Test-Path dist/LiveYT/LiveYT.exe)) { throw "Build gagal: LiveYT.exe tidak ditemukan" }
+
+      - name: Make installer (shortcut desktop otomatis)
+        shell: pwsh
+        run: |
+          $iss = @'
+          [Setup]
+          AppId={{8F3A6C52-4B1D-4E7A-9A2C-5D6E7F809A1B}
+          AppName=LiveYT
+          AppVersion={#AppVersion}
+          AppPublisher=LiveYT
+          DefaultDirName={autopf}\LiveYT
+          DisableProgramGroupPage=yes
+          PrivilegesRequired=lowest
+          OutputDir=installer_out
+          OutputBaseFilename=LiveYT-Setup
+          SetupIconFile=icon.ico
+          UninstallDisplayIcon={app}\LiveYT.exe
+          Compression=lzma2/max
+          SolidCompression=yes
+          WizardStyle=modern
+          CloseApplications=yes
+
+          [Files]
+          Source: "dist\LiveYT\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+
+          [Icons]
+          Name: "{autodesktop}\LiveYT"; Filename: "{app}\LiveYT.exe"; IconFilename: "{app}\LiveYT.exe"
+          Name: "{autoprograms}\LiveYT"; Filename: "{app}\LiveYT.exe"
+
+          [Run]
+          Filename: "{app}\LiveYT.exe"; Description: "Jalankan LiveYT sekarang"; Flags: nowait postinstall skipifsilent
+          '@
+          Set-Content -Path installer.iss -Value $iss -Encoding ascii
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=1.0.$env:GITHUB_RUN_NUMBER" installer.iss
+          if (-not (Test-Path installer_out/LiveYT-Setup.exe)) { throw "Installer gagal dibuat" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiveYT-Setup
+          path: installer_out/LiveYT-Setup.exe
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: LiveYT v${{ github.run_number }}
+          files: installer_out/LiveYT-Setup.exe
